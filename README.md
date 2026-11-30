@@ -67,6 +67,10 @@ conda env create -f environment.yml --prefix .conda
 
 界面中的色标、拉伸和直方图来自当前预览抽样；“精确统计”才会扫描所选波段/切片的全部像元。原始存储值、缩放后的物理值、已有缓存统计分别展示。预览重投影不会修改输入数据。
 
+### 0.4.2 修复
+
+- 导出地图的“另存为”对话框改为**每次显式锚定到默认导出文件夹**（文档\GeoQuickView 导出），不再依赖 Qt 静态对话框对目录参数的处理，避免它在某些电脑上回落到 exe 所在目录（软件目录）。
+
 ### 0.4.1 修复
 
 - 导出地图与重投影的保存对话框默认指向“文档\GeoQuickView 导出”（不可用时回退到用户目录、临时目录），不再依赖程序所在目录或当前工作目录；便携版放在只读位置也能导出。
@@ -123,7 +127,7 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 
 `tests\test_robustness.py` 覆盖安全/健壮性关注点：畸形输入在子进程中运行（原生解析器崩溃与死循环会被捕获，并返回可读错误）、输入文件不被改写、重投影不残留临时文件、核心流程不访问网络；界面检查同时验证打开畸形文件后窗口仍可用。
 
-打包产生 `dist\GeoQuickView\GeoQuickView.exe` 和 `dist\GeoQuickView-0.4.1-windows-x64.zip`（附 `SHA256SUMS.txt`）。
+打包产生 `dist\GeoQuickView\GeoQuickView.exe` 和 `dist\GeoQuickView-0.4.2-windows-x64.zip`（附 `SHA256SUMS.txt`）。
 
 详见 [验证说明](docs/VALIDATION.md)、[需求及开源调研](docs/planning.md)、[开发说明](AGENTS.md)、[已知问题](docs/issues.md)。测试样例由代码生成，不随仓库上传真实科研数据、虚拟环境或缓存。Windows GitHub Actions 工作流负责测试、打包与便携包自检。
 
