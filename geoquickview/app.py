@@ -606,29 +606,42 @@ class MainWindow(W.QMainWindow):
         box.exec()
 
     def choose_save_path(self, title, suggestion, file_filter):
-        """Ask for an output path and retry on the writable default when needed."""
+        """Ask for an output path, anchoring the native dialog to a writable directory.
+
+        The static getSaveFileName helper can fall back to the process working
+        directory (the exe folder) when its directory argument is not honoured,
+        so the dialog is built explicitly and pointed at the folder every time.
+        """
         suggestion = Path(suggestion)
-        path = str(suggestion)
+        directory = suggestion.parent if suggestion.parent.is_dir() else self.output_directory
+        filename = suggestion.name
         for _ in range(3):
-            chosen, _ = W.QFileDialog.getSaveFileName(self, title, path, file_filter)
-            if not chosen:
+            dialog = W.QFileDialog(self, title, str(directory), file_filter)
+            dialog.setAcceptMode(W.QFileDialog.AcceptMode.AcceptSave)
+            dialog.setFileMode(W.QFileDialog.FileMode.AnyFile)
+            dialog.selectFile(filename)
+            if dialog.exec() != W.QDialog.DialogCode.Accepted:
                 return ""
-            chosen_path = Path(chosen)
-            if chosen_path.exists():
+            selected = dialog.selectedFiles()
+            if not selected or not Path(selected[0]).name:
+                return ""
+            chosen = Path(selected[0])
+            if chosen.exists():
                 W.QMessageBox.information(
                     self, "文件已存在",
-                    f"{chosen_path.name} 已存在。为避免覆盖已保存的文件，请换一个文件名。")
-                path = str(unique_output_path(chosen_path.parent, chosen_path.stem, chosen_path.suffix))
+                    f"{chosen.name} 已存在。为避免覆盖已保存的文件，请换一个文件名。")
+                directory = chosen.parent
+                filename = unique_output_path(chosen.parent, chosen.stem, chosen.suffix).name
                 continue
-            parent = chosen_path.parent
-            if directory_writable(parent):
-                return chosen
+            if directory_writable(chosen.parent):
+                return str(chosen)
             W.QMessageBox.information(
                 self, "该文件夹不可写",
-                f"没有写入权限：\n{parent}\n\n"
+                f"没有写入权限：\n{chosen.parent}\n\n"
                 "请改选“文档”或桌面下的文件夹。\n"
                 f"程序默认导出文件夹：\n{self.output_directory}")
-            path = str(self.output_directory/Path(chosen).name)
+            directory = self.output_directory
+            filename = chosen.name
         return ""
 
     def choose_files(self):

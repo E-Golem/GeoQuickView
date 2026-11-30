@@ -15,6 +15,33 @@ from geoquickview.samples import create_samples
 import numpy as np
 from osgeo import gdal
 
+
+class _FakeSaveDialog:
+    """Stand-in for QFileDialog; records the directory the dialog is anchored to."""
+    AcceptMode = W.QFileDialog.AcceptMode
+    FileMode = W.QFileDialog.FileMode
+    anchor_directories = []
+    results = []
+    last_filename = None
+
+    def __init__(self, parent=None, caption="", directory="", file_filter=""):
+        _FakeSaveDialog.anchor_directories.append(Path(directory))
+
+    def setAcceptMode(self, mode):
+        pass
+
+    def setFileMode(self, mode):
+        pass
+
+    def selectFile(self, name):
+        _FakeSaveDialog.last_filename = str(name)
+
+    def exec(self):
+        return W.QDialog.DialogCode.Accepted
+
+    def selectedFiles(self):
+        return [_FakeSaveDialog.results.pop(0)] if _FakeSaveDialog.results else []
+
 application = W.QApplication([])
 for filename in ("msyh.ttc", "segoeui.ttf"):
     path = Path(os.environ.get("WINDIR", "C:/Windows"))/"Fonts"/filename
@@ -230,8 +257,9 @@ with tempfile.TemporaryDirectory() as directory:
     independent.close()
     checks.append("layers render in independent jobs with a visible loading state")
     projected = str(Path(directory)/"gui-reprojected.gpkg")
+    _FakeSaveDialog.results = [projected]
     with patch("geoquickview.app.W.QDialog.exec", return_value=W.QDialog.DialogCode.Accepted), \
-         patch("geoquickview.app.W.QFileDialog.getSaveFileName", return_value=(projected, "GeoPackage")):
+         patch("geoquickview.app.W.QFileDialog", _FakeSaveDialog):
         window.reproject_dialog()
         wait()
     assert Path(projected).is_file()
@@ -239,29 +267,33 @@ with tempfile.TemporaryDirectory() as directory:
     assert Path(opened_path).samefile(projected), (opened_path, projected)
     checks.append("reprojection dialog saves and opens result")
     map_file = str(Path(directory)/"gui-map.png")
+    _FakeSaveDialog.results = [map_file]
+    _FakeSaveDialog.anchor_directories.clear()
     with patch("geoquickview.app.W.QDialog.exec", return_value=W.QDialog.DialogCode.Accepted), \
-         patch("geoquickview.app.W.QFileDialog.getSaveFileName", return_value=(map_file, "PNG")) as save_dialog, \
+         patch("geoquickview.app.W.QFileDialog", _FakeSaveDialog), \
          patch("geoquickview.app.W.QMessageBox.information", return_value=W.QMessageBox.StandardButton.Ok):
         window.export_dialog()
         wait()
     assert Path(map_file).stat().st_size > 5000
-    assert Path(save_dialog.call_args.args[2]).parent == window.output_directory
-    checks.append("map export defaults to a writable folder and writes PNG")
+    assert _FakeSaveDialog.anchor_directories[-1] == window.output_directory
+    checks.append("map export anchors the save dialog to a writable folder and writes PNG")
     assert directory_writable(window.output_directory)
     blocker = Path(directory)/"not-a-folder"
     blocker.write_text("x", encoding="utf-8")
     fallback = str(window.output_directory/"fallback.png")
-    with patch("geoquickview.app.W.QFileDialog.getSaveFileName",
-               side_effect=[(str(blocker/"map.png"), "PNG"), (fallback, "PNG")]) as retry_dialog, \
+    _FakeSaveDialog.results = [str(blocker/"map.png"), fallback]
+    _FakeSaveDialog.anchor_directories.clear()
+    with patch("geoquickview.app.W.QFileDialog", _FakeSaveDialog), \
          patch("geoquickview.app.W.QMessageBox.information") as notice:
         chosen = window.choose_save_path("导出地图", str(blocker/"map.png"), "PNG (*.png)")
     assert chosen == fallback and notice.called
-    assert Path(retry_dialog.call_args.args[2]).parent == window.output_directory
+    assert _FakeSaveDialog.anchor_directories[-1] == window.output_directory
     existing = window.output_directory/"exists.png"
     existing.write_bytes(b"x")
     fresh = str(window.output_directory/"fresh.png")
-    with patch("geoquickview.app.W.QFileDialog.getSaveFileName",
-               side_effect=[(str(existing), "PNG"), (fresh, "PNG")]), \
+    _FakeSaveDialog.results = [str(existing), fresh]
+    _FakeSaveDialog.anchor_directories.clear()
+    with patch("geoquickview.app.W.QFileDialog", _FakeSaveDialog), \
          patch("geoquickview.app.W.QMessageBox.information") as notice:
         chosen = window.choose_save_path("导出地图", str(existing), "PNG (*.png)")
     assert chosen == fresh and notice.called
