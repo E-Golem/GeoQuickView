@@ -42,6 +42,11 @@ with tempfile.TemporaryDirectory(prefix="GeoQuickView-portable-") as temporary:
                                 timeout=180, creationflags=subprocess.CREATE_NO_WINDOW,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
+            if arguments[0] == "--smoke-test":
+                diagnostic = Path(arguments[1]).with_suffix(".json")
+                if diagnostic.is_file():
+                    raise RuntimeError(f"{diagnostic.stem} failed ({result.returncode}):\n"
+                                       + diagnostic.read_text(encoding="utf-8"))
             crash = Path(tempfile.gettempdir())/"GeoQuickView"/"crash.log"
             raise RuntimeError(f"Standalone exe failed ({result.returncode}):\n"+
                                (crash.read_text(encoding="utf-8") if crash.exists() else result.stderr.decode(errors="replace")))
@@ -79,9 +84,10 @@ with tempfile.TemporaryDirectory(prefix="GeoQuickView-portable-") as temporary:
         screenshot = output/f"ui-{name}.png"
         run(["--smoke-test", screenshot, *files])
         ui = json.loads(screenshot.with_suffix(".json").read_text(encoding="utf-8"))
-        assert not ui["errors"] and ui["rendered"] == expected and ui["attributes_displayed"], ui
+        assert not ui["errors"] and not ui["layer_errors"], ui
+        assert ui["rendered"] == expected and ui["attributes_displayed"], ui
         assert not ui["axes_visible"] and "GitHub" in ui["repository_button"], ui
-        if name == "raster-vector":
+        if name in ("raster-vector", "netcdf"):
             assert ui["basemap_rendered"], ui
         if name == "auxiliary":
             assert ui["selections"][0]["variable"] == "temperature", ui

@@ -367,6 +367,18 @@ with tempfile.TemporaryDirectory() as directory:
     standalone = MainWindow()
     standalone.show_error = errors.append
     standalone.show()
+    standalone.resize(560, 540)
+    application.processEvents()
+    standalone.add_layer(inspect(files["nc"]))
+    wait(standalone)
+    assert standalone.basemap_items and not standalone.layer_errors
+    height = standalone.canvas.height()
+    standalone.map_note.setText("正在更新预览…")
+    application.processEvents()
+    assert standalone.canvas.height() == height
+    standalone.remove_layer()
+    wait(standalone)
+    checks.append("compact worldwide NC preview settles without a resize loop or missing provinces")
     standalone.resize(1200, 800)
     application.processEvents()
     standalone.add_layer(inspect(cases["auxiliary"]))
@@ -384,6 +396,8 @@ with tempfile.TemporaryDirectory() as directory:
     wait()
     assert not window.selector.isEnabled()
     assert "temperature" in window.selected()["shown_metadata"]["变量"]
+    assert window.selected()["key"] not in window.layer_errors
+    assert "仅查看属性" in window.map_note.text()
     checks.append("metadata-only NetCDF opens without a renderable variable")
     dialog = MapCrsDialog(window, window.crs_label.text(), window.basemap.wkt)
     assert dialog.combo.count() >= 5

@@ -346,6 +346,12 @@ class GeoIntegration(unittest.TestCase):
         self.assertEqual(len(frame.geometries), 34)
         self.assertNotIn("不完整", frame.note)
 
+    def test_global_viewport_padding_does_not_drop_provinces(self):
+        layer = inspect(Path(geoquickview.__file__).with_name("assets")/"china_provinces.gpkg")
+        # Aspect-locked portrait canvases can include empty space beyond both poles.
+        frame = render(layer, target="EPSG:4326", extent=(-191.5, -270, 186.5, 270), edge=512)
+        self.assertEqual(len(frame.geometries), 34)
+
     def test_proj_data_lookup_covers_source_and_frozen_layouts(self):
         """The frozen bundle keeps PROJ data next to _internal; source uses Library/share."""
         import geoquickview

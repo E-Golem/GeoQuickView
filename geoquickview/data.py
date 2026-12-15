@@ -340,8 +340,22 @@ def render_vector(layer, selection, target, extent, edge, cancel=None):
         source.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     target_sr = reference(target)
     transform = osr.CoordinateTransformation(source, target_sr) if source and target_sr else None
-    native = change_extent(extent, target, source.ExportToWkt() if source else "")
-    src.SetSpatialFilterRect(*native)
+    # A fitted map can have margins outside the geographic domain. Do not
+    # project those margins, or filter a whole-world view by its perimeter.
+    bounds = extent
+    if target_sr and target_sr.IsGeographic() and source and source.IsProjected():
+        x0, y0, x1, y1 = extent
+        pole = math.pi / (2 * target_sr.GetAngularUnits())
+        if y0 >= pole or y1 <= -pole:
+            return Frame(extent, target, note="当前视窗没有数据")
+        if y0 <= -pole and y1 >= pole and x1 - x0 >= 4 * pole:
+            bounds = None
+        else:
+            limit = pole * (1 - 1e-10)
+            bounds = (x0, max(y0, -limit), x1, min(y1, limit))
+    if bounds is not None:
+        native = change_extent(bounds, target, source.ExportToWkt() if source else "")
+        src.SetSpatialFilterRect(*native)
     geometries = []
     # ponytail: bound interactive geometry work; zoom/filter before increasing this ceiling.
     feature_limit, point_limit = 50000, 1000000

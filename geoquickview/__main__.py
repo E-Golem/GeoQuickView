@@ -87,11 +87,14 @@ def main():
         timer = QtCore.QTimer()
         timer.setInterval(200)
         def check():
-            if (window.entries and not window.jobs and not window.rendering and not window.render_timer.isActive()) or elapsed.elapsed() > 45000:
+            idle = not window.jobs and not window.rendering and not window.render_timer.isActive()
+            if ((window.entries or errors) and idle) or elapsed.elapsed() > 45000:
                 output = Path(args.smoke_test).resolve()
                 output.parent.mkdir(parents=True, exist_ok=True)
                 window.grab().save(str(output))
                 report = {"errors": errors, "layers": len(window.entries),
+                          "pending_jobs": len(window.jobs), "rendering": window.rendering,
+                          "layer_errors": window.layer_errors, "map_note": window.map_note.text(),
                           "rendered": sum(entry["frame"] is not None for entry in window.entries.values()),
                           "metadata_only": sum(entry["layer"].kind == "nc" and not entry["selection"].get("variable")
                                                for entry in window.entries.values()),
@@ -105,7 +108,7 @@ def main():
                 timer.stop()
                 window.close()
                 metadata_valid = report["layers"] > 0 and report["metadata_only"] == report["layers"] and report["attributes_displayed"]
-                app.exit(1 if errors or not (report["rendered"] or metadata_valid) else 0)
+                app.exit(1 if not idle or errors or not (report["rendered"] or metadata_valid) else 0)
         timer.timeout.connect(check)
         timer.start()
     return app.exec()

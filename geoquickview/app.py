@@ -212,6 +212,11 @@ class MainWindow(W.QMainWindow):
         self.render_timer.timeout.connect(self.render_scene)
         self._build()
         self._style()
+        # A wrapping status message must never resize the canvas and trigger
+        # another range change while switching between loading and ready.
+        self.map_note.ensurePolished()
+        self.map_note.setFixedHeight(2 * self.map_note.fontMetrics().lineSpacing() + 4)
+        self.map_note.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
         self._menus()
         self.apply_default_geometry()
         self.populate_selection()
@@ -384,6 +389,7 @@ class MainWindow(W.QMainWindow):
         self.legend.setTextFormat(QtCore.Qt.TextFormat.RichText)
         center_layout.addWidget(self.legend)
         self.map_note = W.QLabel("数据保留在本机，查看不会改写源文件。")
+        self.map_note.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.map_note.setObjectName("muted")
         self.map_note.setWordWrap(True)
         center_layout.addWidget(self.map_note)
@@ -715,7 +721,7 @@ class MainWindow(W.QMainWindow):
         self.crs_label.setText("地图视图 · "+crs_name(self.target))
         self.status.showMessage(f"已打开 {layer.name}" + (f"（{assumed_note}）" if assumed_note else ""), 6000)
         if assumed_note:
-            self.map_note.setText(assumed_note + "；可用“地图坐标系…”修正")
+            self.set_map_note(assumed_note + "；可用“地图坐标系…”修正")
         self.request_render()
 
     def populate_selection(self):
@@ -933,7 +939,7 @@ class MainWindow(W.QMainWindow):
                     self.crs_label.setText("地图视图 · "+crs_name(self.target))
                 self.fit_current()
             except ValueError as exc:
-                self.map_note.setText(str(exc))
+                self.set_map_note(str(exc))
         self.request_render()
 
     def dimension_changed(self, dim, value):
@@ -974,7 +980,7 @@ class MainWindow(W.QMainWindow):
             self.canvas.setRange(xRange=(bounds[0], bounds[2]), yRange=(bounds[1], bounds[3]), padding=.025)
             self.request_render()
         except Exception as exc:
-            self.map_note.setText(str(exc))
+            self.set_map_note(str(exc))
 
     def update_zoom_limits(self, bounds):
         span = max(bounds[2]-bounds[0], bounds[3]-bounds[1], 1e-9)
@@ -982,13 +988,8 @@ class MainWindow(W.QMainWindow):
         pixels = 4096
         if entry and entry["layer"].kind == "raster":
             pixels = max(entry["layer"].metadata["宽 × 高"])
-        elif entry and entry["layer"].kind == "nc" and entry["selection"].get("variable"):
-            from .nc import grid_info
-            try:
-                grid = grid_info(entry["layer"].path, entry["selection"]["variable"])
-                pixels = max(len(grid["x"]), len(grid["y"]))
-            except ValueError:
-                pass
+        elif entry and entry["layer"].kind == "nc" and self.nc_grid and entry["selection"].get("variable"):
+            pixels = max(len(self.nc_grid["x"]), len(self.nc_grid["y"]))
         minimum = span / max(pixels, 64) * 4
         maximum = span * 4
         if self.target and self.basemap_enabled.isChecked():
@@ -1119,7 +1120,7 @@ class MainWindow(W.QMainWindow):
         self.generation += 1
         self.render_pending = True
         if self.entries:
-            self.map_note.setText("正在更新预览…")
+            self.set_map_note("正在更新预览…")
         self.render_timer.start()
 
     def render_scene(self):
@@ -1142,6 +1143,8 @@ class MainWindow(W.QMainWindow):
                 for item in entry["items"]:
                     item.hide()
         for entry in visible:
+            if entry["layer"].kind == "nc" and not entry["selection"].get("variable"):
+                continue  # Metadata-only datasets have no preview job.
             token = tokens[entry["key"]]
             entry["want_token"] = token
             if entry["frame"] is not None and entry["frame_token"] == token:
@@ -1246,18 +1249,25 @@ class MainWindow(W.QMainWindow):
             for item in entry["items"]:
                 item.setZValue(count - order.get(entry["key"], 0) - 1)
 
+    def set_map_note(self, text):
+        self.map_note.setText(text)
+        self.map_note.setToolTip(text)
+
     def update_loading_state(self):
         busy = [entry["layer"].name for entry in self.visible() if entry["loading"]]
         if busy:
-            self.map_note.setText(f"正在加载 {len(busy)} 个图层：" + "、".join(busy))
+            self.set_map_note(f"正在加载 {len(busy)} 个图层：" + "、".join(busy))
             return
         notes = [entry["frame"].note for entry in self.visible() if entry["frame"] is not None]
+        for entry in self.visible():
+            if entry["layer"].kind == "nc" and not entry["selection"].get("variable"):
+                notes.append(f'{entry["layer"].name}：没有二维数值变量，当前仅查看属性。')
         for key, message in self.layer_errors.items():
             if key == "basemap":
                 notes.append(message)
             elif key in self.entries:
                 notes.append(f'{self.entries[key]["layer"].name}：{message}')
-        self.map_note.setText("  ·  ".join(dict.fromkeys(notes)) or "没有勾选可见图层")
+        self.set_map_note("  ·  ".join(dict.fromkeys(notes)) or "没有勾选可见图层")
 
     def after_render_update(self, entry):
         self.update_loading_state()
