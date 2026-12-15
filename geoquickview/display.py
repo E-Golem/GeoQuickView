@@ -3,8 +3,8 @@ import numpy as np
 
 
 def limits(data, lower=None, upper=None):
-    finite = np.asarray(data)[np.isfinite(data)]
     if lower is None or upper is None:
+        finite = np.asarray(data)[np.isfinite(data)]
         if finite.size:
             lo, hi = np.percentile(finite[::max(1, finite.size//200000)], [2, 98])
         else:

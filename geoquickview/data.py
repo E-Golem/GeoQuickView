@@ -305,24 +305,30 @@ def _warp_frame(ds, extent, target, edge, scaled=True, cancel=None):
                  unit=ds.GetRasterBand(1).GetUnitType())
 
 
-def render(layer, selection=None, target=None, extent=None, edge=1536, cancel=None):
-    selection = selection or layer.selection
-    wkt, bounds = layer_space(layer, selection)
-    if layer.kind == "nc" and not selection.get("variable"):
-        raise ValueError("没有二维数值变量，当前仅查看属性。")
+def preview_space(wkt, bounds, target, extent):
     target = wkt if target is None else target
     if bool(wkt) != bool(target):
         raise ValueError("有空间参照与未知空间参照的图层不能在同一坐标画布中叠加。")
     extent = extent or change_extent(bounds, wkt, target)
     if extent is None:
         raise ValueError("图层没有可用范围。")
+    return target, extent
+
+
+def render(layer, selection=None, target=None, extent=None, edge=1536, cancel=None):
+    selection = selection or layer.selection
     if cancel and cancel.is_set():
         raise Cancelled("已取消预览")
-    if layer.kind == "vector":
-        return render_vector(layer, selection, target, extent, edge, cancel=cancel)
     if layer.kind == "nc":
+        layer.verify_source()
+        if not selection.get("variable"):
+            raise ValueError("没有二维数值变量，当前仅查看属性。")
         from .nc import render_nc
         return render_nc(layer, selection, target, extent, edge, cancel=cancel)
+    wkt, bounds = layer_space(layer, selection)
+    target, extent = preview_space(wkt, bounds, target, extent)
+    if layer.kind == "vector":
+        return render_vector(layer, selection, target, extent, edge, cancel=cancel)
     return _warp_frame(_selected_raster(layer, selection), extent, target, edge, cancel=cancel)
 
 

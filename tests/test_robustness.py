@@ -91,6 +91,7 @@ class Robustness(unittest.TestCase):
             ("truncated.tif", raster[: len(raster)//3]),
             ("broken.nc", random_bytes),
             ("truncated.nc", netcdf[:512]),
+            ("damaged-hdf5", b"\x89HDF\r\n\x1a\n" + random_bytes[:64]),
             ("empty.geojson", b""),
             ("invalid.geojson", b'{"type": "FeatureCollection", "features": ['),
             ("broken.gpkg", gpkg[:128]),

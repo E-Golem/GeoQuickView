@@ -4,7 +4,7 @@ import math
 import numpy as np
 import xarray as xr
 from osgeo import gdal
-from .data import Layer, Frame, Cancelled, reference, change_extent, dimensions, _warp_frame
+from .data import Layer, Frame, Cancelled, reference, change_extent, dimensions, preview_space, _warp_frame
 
 
 def dataset(path, raw=False):
@@ -294,6 +294,7 @@ def _read(ds, variable, grid, indices, rows=None, cols=None, physical=True):
 def render_nc(layer, selection, target, extent, edge, cancel=None):
     with dataset(layer.path) as ds:
         grid = _grid(ds, selection["variable"])
+        target, extent = preview_space(grid["wkt"], grid["extent"], target, extent)
         native = change_extent(extent, target, grid["wkt"])
         rx, ry, dx, dy = grid["rx"], grid["ry"], grid["dx"], grid["dy"]
         cols = np.flatnonzero((rx >= native[0]-dx) & (rx <= native[2]+dx))
@@ -328,9 +329,9 @@ def dimension_label(path, variable, dim, index):
             # WRF stores its timestamps in a Times(Time, 19) character array
             # instead of a Time coordinate variable.
             if dim.lower() == "time" and "Times" in ds:
-                values = np.asarray(ds["Times"].values)
-                if values.ndim >= 1 and 0 <= index < len(values):
-                    row = np.asarray(values[index]).ravel()
+                times = ds["Times"]
+                if dim in times.dims and 0 <= index < times.sizes[dim]:
+                    row = np.asarray(times.isel({dim: index}).values).ravel()
                     if row.dtype.kind == "S":
                         text = b"".join(row.tolist()).decode("utf-8", "replace")
                     elif row.dtype.kind == "U":

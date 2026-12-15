@@ -204,6 +204,7 @@ class MainWindow(W.QMainWindow):
         self.layer_errors = {}
         self.render_pending = False
         self.operation = None
+        self.query_token = None
         self.demo_directory = None
         self.render_timer = QtCore.QTimer(self)
         self.render_timer.setSingleShot(True)
@@ -447,10 +448,14 @@ class MainWindow(W.QMainWindow):
             control.editingFinished.connect(self.style_changed)
         form.addRow("下限", self.lower)
         form.addRow("上限", self.upper)
+        self.lock_limits = W.QCheckBox("切换时间或层次时固定色标范围")
+        self.lock_limits.setToolTip("沿用当前上下限，方便对比同一变量的切片。切换变量后自动解除。")
+        self.lock_limits.toggled.connect(self.lock_limits_changed)
+        form.addRow(self.lock_limits)
         self.opacity = W.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
         self.opacity.setValue(100)
-        self.opacity.valueChanged.connect(self.style_changed)
+        self.opacity.valueChanged.connect(self.opacity_changed)
         form.addRow("透明度", self.opacity)
         style_layout.addLayout(form)
         auto = W.QPushButton("按预览的 2–98% 重设拉伸")
@@ -557,12 +562,24 @@ class MainWindow(W.QMainWindow):
                 for i in reversed(range(self.layers.count()))
                 if self.layers.item(i).checkState() == QtCore.Qt.CheckState.Checked]
 
-    def run_job(self, fn, callback, label="", heavy=False, error=None):
+    def run_job(self, fn, callback, label="", heavy=False, error=None, scene=None):
         worker = Worker(fn)
         self.jobs.add(worker)
         connection = QtCore.Qt.ConnectionType.QueuedConnection
-        worker.signals.result.connect(callback, connection)
-        worker.signals.error.connect(error or self.show_error, connection)
+        if scene is None:
+            worker.signals.result.connect(callback, connection)
+            worker.signals.error.connect(error or self.show_error, connection)
+        else:
+            # Register before start, including for previews that finish immediately.
+            render_key, worker.scene_token = scene
+            self.render_jobs[render_key] = worker
+
+            def current():
+                return self.render_jobs.get(render_key) is worker and not worker.cancel.is_set()
+
+            worker.signals.result.connect(lambda frame: current() and callback(frame), connection)
+            worker.signals.error.connect(lambda message: current() and error(message), connection)
+            worker.signals.finished.connect(lambda: self.render_finished(render_key, worker), connection)
         worker.signals.finished.connect(lambda: self.finish_job(worker), connection)
         if heavy:
             if self.operation:
@@ -702,19 +719,26 @@ class MainWindow(W.QMainWindow):
         self.request_render()
 
     def populate_selection(self):
+        self.clear_query()
         entry = self.selected()
-        controls = [self.selector, self.rgb_enabled, *self.rgb_bands, self.cmap, self.lower, self.upper, self.opacity]
+        controls = [self.selector, self.rgb_enabled, *self.rgb_bands, self.cmap, self.lower, self.upper,
+                    self.lock_limits, self.opacity]
         blockers = [QtCore.QSignalBlocker(control) for control in controls]
         self.selector.clear()
         while self.dimension_form.rowCount():
             self.dimension_form.removeRow(0)
         self.dimension_spins = {}
         self.dimension_labels = {}
+        self.nc_grid = None
+        self.nc_grid_error = ""
+        self.lock_limits.hide()
         self.rgb_widget.hide()
         if not entry:
             self.selector.setEnabled(False)
             self.active_label.setText("数据详情")
-            self.properties.clear()
+            self.populate_properties()
+            self.update_histogram()
+            self.update_legend()
             return
         layer, selection, style = entry["layer"], entry["selection"], entry["style"]
         self.active_label.setText(layer.name)
@@ -733,14 +757,14 @@ class MainWindow(W.QMainWindow):
         else:
             self.selector.setCurrentText(selection.get("variable") or "")
             try:
-                from .nc import grid_info
+                from .nc import dimension_label, grid_info
                 grid = grid_info(layer.path, selection["variable"]) if selection.get("variable") else {"extra": {}}
+                self.nc_grid = grid
                 for dim, size in grid["extra"].items():
                     spin = W.QSpinBox()
                     spin.setRange(0, size-1)
                     spin.setValue(selection.get("indices", {}).get(dim, 0))
                     spin.valueChanged.connect(lambda value, dim=dim: self.dimension_changed(dim, value))
-                    from .nc import dimension_label
                     box = W.QWidget()
                     row = W.QHBoxLayout(box)
                     row.setContentsMargins(0, 0, 0, 0)
@@ -753,8 +777,10 @@ class MainWindow(W.QMainWindow):
                     self.dimension_form.addRow(f"{dim} [0…{size-1}]", box)
                     self.dimension_spins[dim] = spin
                     self.dimension_labels[dim] = coordinate
-            except ValueError:
-                pass
+            except ValueError as exc:
+                self.nc_grid_error = str(exc)
+            self.lock_limits.setVisible(bool(self.dimension_spins))
+            self.lock_limits.setChecked(entry.get("lock_limits", False))
         self.cmap.setCurrentText(style["cmap"])
         self.lower.setValue(style["lower"] or 0)
         self.upper.setValue(style["upper"] if style["upper"] is not None else 1)
@@ -764,7 +790,12 @@ class MainWindow(W.QMainWindow):
         self.update_histogram()
         self.update_legend()
         try:
-            wkt, bounds = layer_space(layer, selection)
+            if layer.kind == "nc":
+                if not self.nc_grid or not selection.get("variable"):
+                    return
+                wkt, bounds = self.nc_grid["wkt"], self.nc_grid["extent"]
+            else:
+                wkt, bounds = layer_space(layer, selection)
             if bounds and bool(wkt) == bool(self.target):
                 self.update_zoom_limits(change_extent(bounds, wkt, self.target))
         except ValueError:
@@ -783,9 +814,9 @@ class MainWindow(W.QMainWindow):
         if entry["layer"].kind == "nc" and entry["selection"].get("variable"):
             md["当前变量属性"] = md["变量"][entry["selection"]["variable"]]
             md["当前切片索引"] = entry["selection"].get("indices", {})
-            from .nc import grid_info
-            try:
-                spatial = grid_info(entry["layer"].path, entry["selection"]["variable"])
+            # The spatial grid belongs to the variable, not to a time/level index.
+            spatial = self.nc_grid
+            if spatial is not None:
                 md["当前变量空间属性"] = {
                     "坐标系": crs_name(spatial["wkt"]), "坐标系 WKT": spatial["wkt"],
                     "范围": spatial["extent"], "空间坐标单位": coordinate_unit(spatial["wkt"]),
@@ -793,11 +824,9 @@ class MainWindow(W.QMainWindow):
                     "宽 × 高": [len(spatial["x"]), len(spatial["y"])],
                     "网格类型": "规则网格" if spatial["regular"] else
                                 "非均匀网格：预览按等间距近似显示，查询与统计使用原始坐标"}
-            except ValueError as exc:
-                md["当前变量空间属性"] = {"定位状态": str(exc)}
-            from .nc import dimension_label
-            md["当前切片坐标"] = {d: dimension_label(entry["layer"].path, entry["selection"]["variable"], d, i)
-                                  for d, i in entry["selection"].get("indices", {}).items()}
+            else:
+                md["当前变量空间属性"] = {"定位状态": self.nc_grid_error}
+            md["当前切片坐标"] = {d: label.text() for d, label in self.dimension_labels.items()}
         if entry["layer"].kind == "nc" and not entry["selection"].get("variable"):
             md["地图预览"] = "没有二维数值变量；全部文件属性仍可查看和复制。"
         if entry.get("statistics") is not None:
@@ -864,6 +893,19 @@ class MainWindow(W.QMainWindow):
         layout.addWidget(buttons)
         dialog.exec()
 
+    def invalidate_selection(self, entry):
+        """Drop results immediately, before the debounced render can start."""
+        entry["statistics"] = None
+        if self.operation and getattr(self.operation, "statistics_key", None) == entry["key"]:
+            self.cancel_operation()
+        entry["frame"] = entry["frame_token"] = entry["want_token"] = None
+        worker = self.render_jobs.get(entry["key"])
+        if worker:
+            worker.cancel.set()
+        self.clear_entry(entry)
+        if not entry.get("lock_limits"):
+            entry["style"]["lower"] = entry["style"]["upper"] = None
+
     def selection_changed(self, *_):
         entry = self.selected()
         if not entry or self.selector.currentIndex() < 0:
@@ -878,13 +920,14 @@ class MainWindow(W.QMainWindow):
             old = entry["selection"]
             entry["selection"] = {"variable": self.selector.currentText(),
                                   "indices": old.get("indices", {}) if old["variable"] == self.selector.currentText() else {}}
-        entry["style"]["lower"] = entry["style"]["upper"] = None
-        entry["frame"] = None
-        self.paint_entry(entry)
+        entry["lock_limits"] = False
+        self.invalidate_selection(entry)
         self.populate_selection()
         if kind == "nc" and len(self.entries) == 1:
             try:
-                wkt, _ = layer_space(entry["layer"], entry["selection"])
+                if not self.nc_grid:
+                    raise ValueError(self.nc_grid_error)
+                wkt = self.nc_grid["wkt"]
                 if bool(wkt) != bool(self.target):
                     self.target = wkt
                     self.crs_label.setText("地图视图 · "+crs_name(self.target))
@@ -896,11 +939,14 @@ class MainWindow(W.QMainWindow):
     def dimension_changed(self, dim, value):
         entry = self.selected()
         if entry:
+            self.clear_query()
+            self.invalidate_selection(entry)
             entry["selection"].setdefault("indices", {})[dim] = value
             from .nc import dimension_label
             self.dimension_labels[dim].setText(dimension_label(entry["layer"].path, entry["selection"]["variable"], dim, value))
-            entry["style"]["lower"] = entry["style"]["upper"] = None
             self.populate_properties()
+            self.update_histogram()
+            self.update_legend()
             self.request_render()
 
     def current_extent(self):
@@ -1028,6 +1074,7 @@ class MainWindow(W.QMainWindow):
                 change_extent(bounds, source, candidate)
             elif self.basemap_enabled.isChecked():
                 change_extent(self.basemap.extent, self.basemap.wkt, candidate)
+            self.clear_query()
             self.target = candidate
             self.crs_label.setText("地图视图 · "+crs_name(self.target))
             if entry:
@@ -1078,23 +1125,24 @@ class MainWindow(W.QMainWindow):
     def render_scene(self):
         self.render_pending = False
         extent, target = self.current_extent(), self.target
-        if not self.entries and not self.basemap_enabled.isChecked():
-            return
-        # Renders queued for a previous viewport are outdated: stop them before
-        # starting the new generation instead of letting the queue drain first.
-        for worker in list(self.render_jobs.values()):
-            worker.cancel.set()
-        self.render_jobs = {}
         self.layer_errors = {}
-        visible = {entry["key"] for entry in self.visible()}
+        visible = self.visible()
+        tokens = {entry["key"]: self.scene_token(entry, extent, target) for entry in visible}
+        if self.basemap_enabled.isChecked() and target:
+            tokens["basemap"] = (target, tuple(round(float(value), 9) for value in extent))
+        # A visibility or order change need not restart unrelated reads.
+        for key, worker in list(self.render_jobs.items()):
+            if worker.cancel.is_set() or worker.scene_token != tokens.get(key):
+                worker.cancel.set()
+                del self.render_jobs[key]
         for entry in self.entries.values():
-            if entry["key"] not in visible:
+            if entry["key"] not in tokens:
                 entry["loading"] = False
                 self.set_layer_loading(entry, False)
                 for item in entry["items"]:
                     item.hide()
-        for entry in self.visible():
-            token = self.scene_token(entry, extent, target)
+        for entry in visible:
+            token = tokens[entry["key"]]
             entry["want_token"] = token
             if entry["frame"] is not None and entry["frame_token"] == token:
                 entry["loading"] = False
@@ -1105,18 +1153,26 @@ class MainWindow(W.QMainWindow):
                 else:
                     self.paint_entry(entry)
                 continue
+            if entry["key"] in self.render_jobs:
+                continue
             # Never present a previous viewport or slice as if it were current;
             # show the loading state until this layer's own render arrives.
             self.clear_entry(entry)
+            entry["frame"] = entry["frame_token"] = None
             entry["loading"] = True
             self.set_layer_loading(entry, True)
             self.start_layer_render(entry, token, extent, target)
-        if self.basemap_enabled.isChecked() and target:
-            self.start_basemap_render(extent, target)
+        if "basemap" in tokens:
+            self.start_basemap_render(tokens["basemap"], extent, target)
         else:
             self.paint_basemap(None)
         self.apply_order()
         self.update_loading_state()
+        self.update_legend()
+        entry = self.selected()
+        if entry and entry["loading"]:
+            self.update_histogram()
+            self.refresh_preview_property(entry)
 
     def start_layer_render(self, entry, token, extent, target):
         key = entry["key"]
@@ -1125,34 +1181,28 @@ class MainWindow(W.QMainWindow):
         def calculate(cancel, progress):
             return render(layer, selection, target, extent, 1536, cancel=cancel)
 
-        worker = self.run_job(calculate,
-                              lambda frame: self.layer_rendered(key, token, frame),
-                              error=lambda message: self.layer_failed(key, token, message))
-        self.render_jobs[key] = worker
-        worker.signals.finished.connect(lambda: self.render_finished(key, worker),
-                                        QtCore.Qt.ConnectionType.QueuedConnection)
+        self.run_job(calculate, lambda frame: self.layer_rendered(key, token, frame),
+                     error=lambda message: self.layer_failed(key, token, message), scene=(key, token))
 
-    def start_basemap_render(self, extent, target):
-        token = ("basemap", tuple(round(float(value), 9) for value in extent), target)
+    def start_basemap_render(self, token, extent, target):
         if self.basemap_frame_token == token and self.basemap_frame is not None:
             if not self.basemap_items:
                 self.paint_basemap(self.basemap_frame)
             return
-        self.basemap_frame_token = token
+        if "basemap" in self.render_jobs:
+            return
+        self.paint_basemap(None)
 
         def calculate(cancel, progress):
             return render(self.basemap, self.basemap.selection, target, extent, 1536, cancel=cancel)
 
         def completed(frame):
-            if self.basemap_frame_token == token:
-                self.basemap_frame = frame
-                self.paint_basemap(frame)
-                self.update_loading_state()
+            self.basemap_frame_token = token
+            self.basemap_frame = frame
+            self.paint_basemap(frame)
+            self.update_loading_state()
 
-        worker = self.run_job(calculate, completed, error=lambda message: self.basemap_failed(token, message))
-        self.render_jobs["basemap"] = worker
-        worker.signals.finished.connect(lambda: self.render_finished("basemap", worker),
-                                        QtCore.Qt.ConnectionType.QueuedConnection)
+        self.run_job(calculate, completed, error=self.basemap_failed, scene=("basemap", token))
 
     def layer_rendered(self, key, token, frame):
         entry = self.entries.get(key)
@@ -1164,7 +1214,7 @@ class MainWindow(W.QMainWindow):
         self.set_layer_loading(entry, False)
         if self.is_visible(entry):
             self.paint_entry(entry)
-        self.after_render_update()
+        self.after_render_update(entry)
 
     def layer_failed(self, key, token, message):
         entry = self.entries.get(key)
@@ -1178,22 +1228,16 @@ class MainWindow(W.QMainWindow):
         self.set_layer_loading(entry, False)
         self.clear_entry(entry)
         self.layer_errors[key] = message.splitlines()[-1]
-        self.after_render_update()
+        self.after_render_update(entry)
 
-    def basemap_failed(self, token, message):
-        if "已取消" in message:
-            return  # superseded; the next render_scene starts a fresh attempt
-        if self.basemap_frame_token == token:
-            self.basemap_frame_token = None
-            self.layer_errors["basemap"] = "中国省界暂不可绘制：" + message.splitlines()[-1]
-            self.update_loading_state()
+    def basemap_failed(self, message):
+        self.layer_errors["basemap"] = "中国省界暂不可绘制：" + message.splitlines()[-1]
+        self.update_loading_state()
 
     def render_finished(self, key, worker):
         if self.render_jobs.get(key) is worker:
             del self.render_jobs[key]
         self.update_loading_state()
-        if not self.render_jobs and self.render_pending:
-            self.render_timer.start()
 
     def apply_order(self):
         order = {entry["key"]: index for index, entry in enumerate(self.ordered())}
@@ -1215,12 +1259,11 @@ class MainWindow(W.QMainWindow):
                 notes.append(f'{self.entries[key]["layer"].name}：{message}')
         self.map_note.setText("  ·  ".join(dict.fromkeys(notes)) or "没有勾选可见图层")
 
-    def after_render_update(self):
+    def after_render_update(self, entry):
         self.update_loading_state()
-        self.update_histogram()
         self.update_legend()
-        entry = self.selected()
-        if entry:
+        if self.selected() is entry:
+            self.update_histogram()
             self.refresh_preview_property(entry)
 
     def refresh_preview_property(self, entry):
@@ -1293,12 +1336,24 @@ class MainWindow(W.QMainWindow):
             self.lower.setValue(style["lower"])
             self.upper.setValue(style["upper"])
 
+    def lock_limits_changed(self, checked):
+        entry = self.selected()
+        if entry:
+            entry["lock_limits"] = checked
+
+    def opacity_changed(self, value):
+        entry = self.selected()
+        if entry:
+            entry["style"]["opacity"] = value / 100
+            for item in entry["items"]:
+                item.setOpacity(value / 100)
+
     def style_changed(self, *_):
         entry = self.selected()
         if not entry:
             return
         entry["style"].update(cmap=self.cmap.currentText(), lower=self.lower.value(),
-                              upper=self.upper.value(), opacity=self.opacity.value()/100)
+                              upper=self.upper.value())
         self.paint_entry(entry)
         self.update_legend()
 
@@ -1363,19 +1418,33 @@ class MainWindow(W.QMainWindow):
             point = self.canvas.getViewBox().mapSceneToView(position)
             self.coordinate.setText(f"X  {point.x():.5f}    Y  {point.y():.5f}")
 
+    def clear_query(self):
+        self.query_token = None
+        self.query_text.clear()
+        if self.status.currentMessage() == "正在读取原始分辨率数据…":
+            self.status.clearMessage()
+
     def map_clicked(self, event):
         entry = self.selected()
         if not entry or event.button() != QtCore.Qt.MouseButton.LeftButton:
             return
         point = self.canvas.getViewBox().mapSceneToView(event.scenePos())
         layer, selection, target = entry["layer"], deepcopy(entry["selection"]), self.target
-        key = entry["key"]
+        self.query_text.clear()
+        token = self.query_token = object()
+
         def ready(value):
-            if self.selected() and self.selected()["key"] == key:
+            if token is self.query_token:
                 self.query_text.setPlainText(text_json(value))
                 self.tabs.setCurrentWidget(self.query_text)
+                self.status.showMessage("查询完成", 3000)
+
+        def failed(message):
+            if token is self.query_token:
+                self.show_error(message)
+
         self.run_job(lambda *_: query(layer, selection, point.x(), point.y(), target), ready,
-                     "正在读取原始分辨率数据…")
+                     "正在读取原始分辨率数据…", error=failed)
 
     def copy_properties(self):
         entry = self.selected()
@@ -1391,7 +1460,10 @@ class MainWindow(W.QMainWindow):
 
         def ready(value):
             target = self.entries.get(key)
-            if target is None:
+            if worker.cancel.is_set():
+                self.status.showMessage("统计已取消", 3000)
+                return
+            if target is None or target["selection"] != selection:
                 return
             target["statistics"] = value
             if self.selected() is target:
@@ -1399,8 +1471,10 @@ class MainWindow(W.QMainWindow):
                 self.reveal_statistics()
             self.status.showMessage("精确统计完成，结果位于“属性”标签页", 6000)
 
-        self.run_job(lambda cancel, progress: exact_statistics(layer, selection, cancel, progress),
-                     ready, "正在全量计算当前选择的统计…", heavy=True)
+        worker = self.run_job(lambda cancel, progress: exact_statistics(layer, selection, cancel, progress),
+                              ready, "正在全量计算当前选择的统计…", heavy=True)
+        if worker:
+            worker.statistics_key = key
 
     def reveal_statistics(self):
         """Switch to the property tab and point at the fresh exact statistics."""

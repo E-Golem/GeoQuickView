@@ -60,6 +60,18 @@ class GeoIntegration(unittest.TestCase):
         frame = render(layer, selection, layer.wkt, edge=64)
         self.assertLessEqual(max(frame.data.shape), 64)
 
+    def test_nc_preview_opens_once_and_honors_source_changes(self):
+        from geoquickview import nc
+        layer = inspect(self.files["nc"])
+        with patch.object(nc, "dataset", wraps=nc.dataset) as opened:
+            frame = render(layer, target="EPSG:3857", edge=64)
+            self.assertTrue(np.isfinite(frame.data).any())
+            self.assertEqual(opened.call_count, 1)
+            layer.fingerprint = (0, 0)
+            with self.assertRaisesRegex(ValueError, "输入文件已变化"):
+                render(layer, edge=64)
+            self.assertEqual(opened.call_count, 1)
+
     def test_vector_formats_and_projection(self):
         target = reference("EPSG:3857").ExportToWkt()
         for kind in ("vector", "gpkg", "shp"):

@@ -149,6 +149,13 @@ with tempfile.TemporaryDirectory() as directory:
     assert window.selected()["style"]["lower"] == 280
     checks.append("manual colour limits")
     from unittest.mock import patch
+    image = window.selected()["items"][0]
+    with patch("geoquickview.app.rgba", side_effect=AssertionError("unnecessary recolouring")):
+        for opacity in (65, 30, 100):
+            window.opacity.setValue(opacity)
+            assert window.selected()["items"][0] is image
+            assert image.opacity() == window.selected()["style"]["opacity"] == opacity / 100
+    checks.append("opacity updates reuse the image without recolouring")
     previous_crs = window.target
     with patch("geoquickview.app.MapCrsDialog.exec", return_value=W.QDialog.DialogCode.Accepted), \
          patch("geoquickview.app.MapCrsDialog.value", return_value="EPSG:3857"), \
@@ -185,14 +192,53 @@ with tempfile.TemporaryDirectory() as directory:
     wait()
     assert window.canvas.getViewBox().state["limits"]["xRange"][0] == nc_minimum
     assert window.selected()["shown_metadata"]["当前变量空间属性"]["X/Y 分辨率"] == [5., 5.]
+    window.statistics()
+    wait()
+    assert window.statistics_property is not None
+    window.query_text.setPlainText("old slice")
     window.dimension_spins["time"].setValue(1)
+    assert window.statistics_property is None and window.selected()["statistics"] is None
+    assert "精确统计（全量，物理值）" not in window.selected()["shown_metadata"]
+    assert not window.query_text.toPlainText() and not window.selected()["items"]
+    assert window.selected()["frame"] is None
+    checks.append("changing a slice immediately invalidates old statistics, query and preview")
+    wait()
+    window.lower.setValue(250)
+    window.upper.setValue(360)
+    window.style_changed()
+    window.lock_limits.setChecked(True)
     window.dimension_spins["level"].setValue(1)
     wait()
     assert window.selected()["selection"]["indices"] == {"time": 1, "level": 1}
     assert "2026-01-02" in window.dimension_labels["time"].text()
     checks.append("NC slicing and CF time label")
+    assert (window.lower.value(), window.upper.value()) == (250, 360)
+    from unittest.mock import Mock
+    click = Mock()
+    click.button.return_value = QtCore.Qt.MouseButton.LeftButton
+    click.scenePos.return_value = window.canvas.sceneBoundingRect().center()
+    with patch.object(window, "run_job") as submit:
+        window.map_clicked(click)
+        first = submit.call_args.args[1]
+        window.map_clicked(click)
+        second = submit.call_args.args[1]
+        second({"click": 2})
+        first({"click": 1})
+        assert json.loads(window.query_text.toPlainText()) == {"click": 2}
+        window.statistics()
+        late_statistics = submit.call_args.args[1]
+        submit.return_value.cancel.is_set.return_value = False
+        window.dimension_spins["time"].setValue(2)
+        second({"click": 2})
+        late_statistics({"old": True})
+        assert not window.query_text.toPlainText() and window.selected()["statistics"] is None
+    wait()
+    checks.append("out-of-order query and statistics callbacks cannot replace current results")
     window.selector.setCurrentText("precipitation")
     wait()
+    assert not window.lock_limits.isChecked()
+    assert (window.lower.value(), window.upper.value()) != (250, 360)
+    checks.append("locked colour limits follow slices and reset on variable changes")
     assert set(window.dimension_spins) == {"time"}
     checks.append("NC variables with different dimensions")
     window.add_layer(inspect(files["vector"]))
@@ -229,6 +275,19 @@ with tempfile.TemporaryDirectory() as directory:
         wait()
     assert not cache_calls, cache_calls
     checks.append("visibility toggle reuses cached layer previews instead of re-reading")
+    # Don't pump Qt events until two identical requests have been queued.
+    # Even a very fast worker must still have its completion signal connected.
+    old_token = window.basemap_frame_token
+    window.canvas.getViewBox().scaleBy((.9, .9))
+    window.render_timer.stop()
+    window.render_scene()
+    pending = window.render_jobs.copy()
+    assert "basemap" in pending and window.basemap_frame_token == old_token
+    window.render_scene()
+    assert window.render_jobs == pending and not any(job.cancel.is_set() for job in pending.values())
+    wait()
+    assert window.basemap_items and window.basemap_frame_token != old_token
+    checks.append("identical pending renders are reused and basemap cache keys follow completed frames")
 
     independent = MainWindow()
     independent.show_error = errors.append
